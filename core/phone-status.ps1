@@ -228,7 +228,10 @@ function Get-PhoneStatus {
     }
 
     # 合并同类 dumpsys: 6 次 -> 4 次; 保留 mCurrentFocus 作为兜底
-    $cmd = 'dumpsys activity activities|grep -m1 topResumedActivity;dumpsys window|grep -m1 mCurrentFocus;dumpsys power|grep -E "mWakefulness|Display Power";dumpsys battery|grep -E "level|status"'
+    # 注意: grep 的正则只能用单引号。整条命令后面会被 adb 的 shell "..." 再包一层
+    # 双引号, 里面再出现双引号会被 Windows 的命令行解析提前截断 —— battery 那段
+    # 就会被当成一条独立命令, 结果是状态里只有应用名没有电量。
+    $cmd = "dumpsys activity activities|grep -m1 topResumedActivity;dumpsys window|grep -m1 mCurrentFocus;dumpsys power|grep -E 'mWakefulness|Display Power';dumpsys battery|grep -E 'level|status'"
 
     # 先试 phone.txt 里的序列号; 失效(端口变了/重启)就从 adb devices 现取
     $cands = @($serial)
