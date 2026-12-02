@@ -369,16 +369,27 @@ function Get-MyPlayer {
     # 分数: playerscores 只返回一个人的一份数据, 比 playerlist 小两个数量级
     if ($ShowKda -or $ShowCs) {
         $sc = $null
-        try {
-            $sn = [uri]::EscapeDataString($ident.Name)
-            $sc = Get-Json ($LiveBase + '/liveclientdata/playerscores?summonerName=' + $sn) '' 500
-        } catch { }
+        $sn = [uri]::EscapeDataString($ident.Name)
+        # 新版客户端把参数名从 summonerName 换成了 riotId(用旧名直接 400),
+        # 两个都试一下, 免得游戏更新后 KDA 突然整段消失。
+        try { $sc = Get-Json ($LiveBase + '/liveclientdata/playerscores?riotId=' + $sn) '' 500 } catch { }
+        if (-not $sc) {
+            try { $sc = Get-Json ($LiveBase + '/liveclientdata/playerscores?summonerName=' + $sn) '' 500 } catch { }
+        }
         if ($sc) {
             $me.scores = [pscustomobject]@{
                 kills      = [int]$sc.kills
                 deaths     = [int]$sc.deaths
                 assists    = [int]$sc.assists
                 creepScore = [int]$sc.creepScore
+            }
+        } elseif ($Script:PlayerList) {
+            # 兜底: 玩家列表里本来就带分数, 晚几秒但不会整段消失
+            foreach ($p in $Script:PlayerList) {
+                if ([string]$p.summonerName -eq $ident.Name -and $p.scores) {
+                    $me.scores = $p.scores
+                    break
+                }
             }
         }
     }
