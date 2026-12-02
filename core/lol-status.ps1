@@ -23,6 +23,16 @@ $ChampPath  = Join-Path $Core 'champ-zh.json'
 $TodayPath  = Join-Path $Data 'today.json'
 $EogPath    = Join-Path $Data 'eog.cache'
 $Script:PlayerList = $null
+$Script:PlayerListAt = $null
+$Script:MyIdent = $null
+$Script:IdentFailAt = $null
+$Script:SessionPhase = ''
+$Script:SessionQueueId = 0
+$Script:SessionMode = $null
+$Script:SessionGameId = [long]0
+$Script:QueueMap = $null
+$Script:QueueMapLoaded = $false
+$Script:TodayDirty = $true
 $Script:ChampMap = $null
 
 # 测试用: 可用环境变量替换地址
@@ -43,6 +53,17 @@ $CountPractice = $false  # 今日统计是否包含训练/自定义/新手模式
 $AliveStyle   = 'full'   # full=队友 4/5 · 敌方 3/5 ;  short=4v5
 $ShowSpin     = $false    # 心跳点(每 5 秒换一个, 让 5 秒一帧看起来是活的)
 # ====================================
+
+# 结算阶段的诊断: 不管 Dbg 开没开都写(频率很低), 出问题时能直接看到
+function Write-Diag([string]$m) {
+    $line = '{0}  {1}' -f (Get-Date -Format 'HH:mm:ss'), $m
+    try {
+        if ((Test-Path $LLogPath) -and ((Get-Item $LLogPath).Length -gt 512000)) {
+            [IO.File]::WriteAllText($LLogPath, '', (New-Object Text.UTF8Encoding($false)))
+        }
+        Add-Content -Path $LLogPath -Value $line -Encoding UTF8
+    } catch { }
+}
 
 function Write-Log([string]$m) {
     if (-not $Dbg) { return }
@@ -83,7 +104,7 @@ function Get-Raw([string]$url, [string]$auth, [int]$timeoutMs = 800) {
     $req.Proxy              = $null
     $req.Timeout            = $timeoutMs
     $req.ReadWriteTimeout   = $timeoutMs
-    $req.KeepAlive          = $false
+    $req.KeepAlive          = $true
     $req.UserAgent          = 'NekoTrak-LoL'
     if ($auth) { $req.Headers.Add('Authorization', $auth) }
     $resp = $req.GetResponse()
@@ -207,26 +228,31 @@ $ModeZh = @{
 
 function Get-QueueName([int]$id) {
     if ($id -le 0) { return $null }
-    $map = $null
-    if (Test-Path $QueuesPath) {
-        $fresh = ((Get-Date) - (Get-Item $QueuesPath).LastWriteTime).TotalDays -lt 7
-        if ($fresh) {
-            try { $map = [IO.File]::ReadAllText($QueuesPath, [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { $map = $null }
-        }
-    }
-    if ($null -eq $map) {
-        try {
-            $list = Get-LcuJson '/lol-game-queues/v1/queues'
-            if ($list) {
-                $o = @{}
-                foreach ($q in $list) { if ($q.id -gt 0 -and $q.name) { $o[[string]$q.id] = [string]$q.name } }
-                $o | ConvertTo-Json -Compress | Set-Content -Path $QueuesPath -Encoding UTF8
-                $map = $o
+    # 队列表不会变, 读一次就够; 之前每轮都重新读文件 + 解析, 白烧 3ms
+    if (-not $Script:QueueMapLoaded) {
+        $map = $null
+        if (Test-Path $QueuesPath) {
+            $fresh = ((Get-Date) - (Get-Item $QueuesPath).LastWriteTime).TotalDays -lt 7
+            if ($fresh) {
+                try { $map = [IO.File]::ReadAllText($QueuesPath, [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { $map = $null }
             }
-        } catch { Write-Log "queues fetch failed" }
+        }
+        if ($null -eq $map) {
+            try {
+                $list = Get-LcuJson '/lol-game-queues/v1/queues'
+                if ($list) {
+                    $o = @{}
+                    foreach ($q in $list) { if ($q.id -gt 0 -and $q.name) { $o[[string]$q.id] = [string]$q.name } }
+                    $o | ConvertTo-Json -Compress | Set-Content -Path $QueuesPath -Encoding UTF8
+                    $map = $o
+                }
+            } catch { Write-Log "queues fetch failed" }
+        }
+        if ($map) { $Script:QueueMap = $map }
+        $Script:QueueMapLoaded = $true
     }
-    if ($null -eq $map) { return $null }
-    $n = $map.([string]$id)
+    if (-not $Script:QueueMap) { return $null }
+    $n = $Script:QueueMap.([string]$id)
     if ($n) { return ([string]$n).Trim() }
     return $null
 }
@@ -252,27 +278,133 @@ function Get-ChampZh([string]$alias) {
     return $alias
 }
 
-function Get-MyPlayer {
+# 一局之内「我是谁 / 玩什么英雄 / 在哪一边 / 队友敌人是谁」都不会变,
+# 所以这部分整局只解析一次; 每秒在变的分数、等级分别走两个更轻的接口。
+#
+# playerlist 是游戏内最重的接口(10 个玩家的全部装备/符文/技能/召唤师技能),
+# 每轮拉一次会让游戏进程反复序列化上百 KB, 实测掉几十帧。
+# 之前是整体 8 秒缓存一次 —— 那等于把 KDA 也一起冻住了, 既不准也不省。
+function Reset-PlayerCache {
+    $Script:MyIdent      = $null
+    $Script:PlayerList   = $null
+    $Script:PlayerListAt = $null
+    $Script:MyIsDead     = $false
+}
+
+# 只有玩家列表(含 isDead)需要周期性取, 给「存活人数 / 阵亡倒计时」用,
+# 这两个功能本来也不需要每秒更新, 默认 5 秒一次。
+function Get-PlayerList([int]$ttlSec = 5) {
+    $now = Get-Date
+    if ($Script:PlayerList -and $Script:PlayerListAt -and
+        ($now - [datetime]$Script:PlayerListAt).TotalSeconds -lt $ttlSec) {
+        return $Script:PlayerList
+    }
+    $list = $null
+    try { $list = Get-Json ($LiveBase + '/liveclientdata/playerlist') '' 700 } catch { }
+    if (-not $list) {
+        $Script:PlayerList = $null
+        $Script:PlayerListAt = $null
+        return $null
+    }
+    $Script:PlayerList = $list
+    $Script:PlayerListAt = $now
+    return $list
+}
+
+# 身份只认一次: 名字 -> 英雄 -> 队伍。之后整局都不再碰 playerlist。
+function Get-MyIdent {
+    if ($Script:MyIdent) { return $Script:MyIdent }
+
+    # 刚进游戏时 playerlist 可能还没准备好, 失败后 4 秒内不重试, 免得每轮拉大包
+    $now = Get-Date
+    if ($Script:IdentFailAt -and ($now - [datetime]$Script:IdentFailAt).TotalSeconds -lt 4) { return $null }
+
     $who = $null
     try { $who = [string](Get-Json ($LiveBase + '/liveclientdata/activeplayername') '' 500) } catch { }
     if (-not $who) {
         try { $who = [string](Get-Json ($LiveBase + '/liveclientdata/activeplayer') '' 500).summonerName } catch { }
     }
-    Write-Log "who=$who"
-    $list = $null
-    try { $list = Get-Json ($LiveBase + '/liveclientdata/playerlist') '' 700 } catch { }
-    if (-not $list) { return $null }
-    $Script:PlayerList = $list
+
+    $list = Get-PlayerList 0
+    if (-not $list) { $Script:IdentFailAt = $now; return $null }
+
+    $me = $null
     foreach ($p in $list) {
-        if ($who -and $p.summonerName -eq $who) { return $p }
+        if ($who -and $p.summonerName -eq $who) { $me = $p; break }
     }
-    foreach ($p in $list) {
-        if ($who -and $p.riotIdGameName -and [string]$p.riotIdGameName -eq [string]$who) { return $p }
+    if (-not $me) {
+        foreach ($p in $list) {
+            if ($who -and $p.riotIdGameName -and [string]$p.riotIdGameName -eq [string]$who) { $me = $p; break }
+        }
     }
-    foreach ($p in $list) {
-        if ($who -and $p.riotId -and ([string]$p.riotId).StartsWith($who)) { return $p }
+    if (-not $me) {
+        foreach ($p in $list) {
+            if ($who -and $p.riotId -and ([string]$p.riotId).StartsWith($who)) { $me = $p; break }
+        }
     }
-    return $null
+    if (-not $me) { $Script:IdentFailAt = $now; return $null }
+
+    $Script:MyIdent = [pscustomobject]@{
+        Name     = [string]$me.summonerName
+        Champion = [string]$me.championName
+        Team     = [string]$me.team
+    }
+    return $Script:MyIdent
+}
+
+function Get-MyPlayer {
+    $ident = Get-MyIdent
+    if (-not $ident) { return $null }
+
+    $me = [pscustomobject]@{
+        summonerName = $ident.Name
+        championName = $ident.Champion
+        team         = $ident.Team
+        level        = $null
+        isDead       = $false
+        respawnTimer = [double]0
+        scores       = $null
+    }
+
+    # 分数: playerscores 只返回一个人的一份数据, 比 playerlist 小两个数量级
+    if ($ShowKda -or $ShowCs) {
+        $sc = $null
+        try {
+            $sn = [uri]::EscapeDataString($ident.Name)
+            $sc = Get-Json ($LiveBase + '/liveclientdata/playerscores?summonerName=' + $sn) '' 500
+        } catch { }
+        if ($sc) {
+            $me.scores = [pscustomobject]@{
+                kills      = [int]$sc.kills
+                deaths     = [int]$sc.deaths
+                assists    = [int]$sc.assists
+                creepScore = [int]$sc.creepScore
+            }
+        }
+    }
+
+    # 等级 / 存活 / 阵亡倒计时一起从 playerlist 取(玩家列表本来就要拿),
+    # 这三项都不需要每秒刷新, 省掉每轮一次的 activeplayer 请求
+    # —— 那个接口要序列化整套符文、技能、属性, 是游戏进程里挺重的一次活。
+    if ($ShowLevel -or $ShowAlive -or $ShowRespawn) {
+        # 活着的时候玩家列表 6 秒刷一次就够了(存活人数本来就没人盯着秒看);
+        # 自己死了才需要秒级的复活倒计时, 这时缩短到 2 秒 —— 反正那时候你也没在操作。
+        $ttl = 6
+        if ($Script:MyIsDead) { $ttl = 2 }
+        $list = Get-PlayerList $ttl
+        if ($list) {
+            foreach ($p in $list) {
+                if ([string]$p.summonerName -eq $ident.Name) {
+                    if ($ShowLevel -and $p.level) { $me.level = [int]$p.level }
+                    $me.isDead = [bool]$p.isDead
+                    if ($p.respawnTimer) { $me.respawnTimer = [double]$p.respawnTimer }
+                    $Script:MyIsDead = $me.isDead
+                    break
+                }
+            }
+        }
+    }
+    return $me
 }
 
 # ---------- 今日统计 / 排队时长 / 结算 ----------
@@ -316,6 +448,11 @@ function Get-TodayStats {
         } catch { }
     }
     $today = $dayDate.ToString('yyyy-MM-dd')
+
+    # 只有守护进程置脏(一局刚结束)时才真正去查, 其余时间直接返回上次结果
+    if ($Script:TodayCache -and -not $Script:TodayDirty -and [string]$Script:TodayCache.date -eq $today) {
+        return $Script:TodayCache
+    }
 
     # 30 秒缓存(只是避免每 2 秒都请求一次, 不累加任何数据)
     if (Test-Path $TodayPath) {
@@ -363,7 +500,9 @@ function Get-TodayStats {
     try {
         [IO.File]::WriteAllText($TodayPath, ($out | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding($false)))
     } catch { }
-    return [pscustomobject]@{ date = $today; games = $games; seconds = [long]$secs; truncated = $truncated }
+    $Script:TodayCache = [pscustomobject]@{ date = $today; games = $games; seconds = [long]$secs; truncated = $truncated }
+    $Script:TodayDirty = $false
+    return $Script:TodayCache
 }
 
 function Get-QueueElapsed {
@@ -425,7 +564,7 @@ function Get-EogSummary([long]$gameId) {
     $info = Get-EogInfo
     $gid = $info.id
     if ($gid -le 0) { $gid = $gameId }
-    Write-Log ("eog: target gameId=" + $gid + " length=" + $info.len)
+    Write-Diag ("eog: target gameId=" + $gid + " length=" + $info.len)
 
     if ($gid -gt 0 -and (Test-Path $EogPath)) {
         try {
@@ -464,7 +603,7 @@ function Get-EogSummary([long]$gameId) {
             if ($g -and $info.len -gt 0) {
                 $diff = [Math]::Abs([double]$g.gameDuration - [double]$info.len)
                 if ($diff -gt 10) {
-                    Write-Log ("eog: 时长不符(战绩 " + [int]$g.gameDuration + "s vs 结算 " + $info.len + "s), 丢弃")
+                    Write-Diag ("eog: 时长不符(战绩 " + [int]$g.gameDuration + "s vs 结算 " + $info.len + "s), 丢弃")
                     $g = $null
                 }
             }
@@ -484,7 +623,7 @@ function Get-EogSummary([long]$gameId) {
 
         if (-not $g) {
             # 战绩还没刷新出来, 这一轮先不猜, 也绝不写缓存
-            Write-Log 'eog: 战绩里还没有这一局'
+            Write-Diag 'eog: 战绩里还没有这一局'
             return '对局结束'
         }
 
@@ -517,7 +656,7 @@ function Get-EogSummary([long]$gameId) {
             if ([long]$g.gameId -gt 0) { $gid = [long]$g.gameId }
         }
     } catch {
-        Write-Log ('eog failed: ' + $_.Exception.Message)
+        Write-Diag ('eog failed: ' + $_.Exception.Message)
     }
 
     if (-not $result) { $result = '对局结束' }
@@ -540,6 +679,9 @@ try {
     Write-Log "[t=$($sw.ElapsedMilliseconds)ms] live not available (not in game)"
 }
 
+# 不在对局里就把整局缓存清掉, 保证下一局重新识别身份(两个连着的对局玩家不同)
+if (-not $game) { Reset-PlayerCache }
+
 # 2) 客户端状态
 Write-Log "[t=$($sw.ElapsedMilliseconds)ms] before lcu"
 $phase = $null
@@ -551,13 +693,31 @@ $queueId  = 0
 $gameMode = $null
 $gameId   = [long]0
 if ($phase) {
-    $session = Get-LcuJson '/lol-gameflow/v1/session'
-    if ($session -and $session.gameData) {
-        if ($session.gameData.queue) { $queueId = [int]$session.gameData.queue.id }
-        $gameMode = [string]$session.gameData.gameMode
-        if ($session.gameData.gameId) { $gameId = [long]$session.gameData.gameId }
+    # 进游戏之后 session 里的东西(队列 / 模式 / 对局 ID)就不再变了,
+    # 每轮重复拉等于让客户端白做一次序列化。同一个 phase 内只拉一次,
+    # 换阶段(选人 -> 游戏中 -> 结算)才重新取。
+    if ($Script:SessionPhase -eq $phase -and $Script:SessionQueueId -gt 0) {
+        $queueId  = [int]$Script:SessionQueueId
+        $gameMode = [string]$Script:SessionMode
+        $gameId   = [long]$Script:SessionGameId
+    } else {
+        $session = Get-LcuJson '/lol-gameflow/v1/session'
+        if ($session -and $session.gameData) {
+            if ($session.gameData.queue) { $queueId = [int]$session.gameData.queue.id }
+            $gameMode = [string]$session.gameData.gameMode
+            if ($session.gameData.gameId) { $gameId = [long]$session.gameData.gameId }
+        }
+        if ($queueId -gt 0) {
+            $Script:SessionPhase   = $phase
+            $Script:SessionQueueId = $queueId
+            $Script:SessionMode    = $gameMode
+            $Script:SessionGameId  = $gameId
+        }
     }
     Write-Log "lcu ok: phase=$phase queueId=$queueId mode=$gameMode"
+} else {
+    $Script:SessionPhase   = ''
+    $Script:SessionQueueId = 0
 }
 $Script:LastPhase = $phase
 $Script:HasSession = [bool]$phase

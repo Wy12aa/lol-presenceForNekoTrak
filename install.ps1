@@ -62,22 +62,38 @@ if (-not (Test-Path $adb)) {
     Say '  [2/3] adb 已存在'
 }
 
-# 3) 启动守护进程（如果没在跑）
+# 3) 守护进程: 一律重启一次
+#    presence-daemon.ps1 是进程启动时加载的, 热重载只对 lol-status.ps1 生效;
+#    覆盖升级时不重启, 主循环的改动就永远装不进去。
+$lockPath = Join-Path $data 'daemon.lock'
+$stopPath = Join-Path $data 'daemon.stop'
 $running = $false
 try {
-    $fs = [IO.File]::Open((Join-Path $data 'daemon.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+    $fs = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
     $fs.Close()
 } catch {
     $running = $true
 }
+
 if ($running) {
-    Say '  [3/3] 守护进程已在运行'
-} else {
-    Say '  [3/3] 启动守护进程...'
-    Start-Process 'powershell.exe' -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', (Join-Path $core 'presence-daemon.ps1') -WindowStyle Hidden
-    Start-Sleep -Seconds 2
-    Say '        已启动'
+    Say '  [3/3] 先停止已在运行的守护进程...'
+    try { [IO.File]::WriteAllText($stopPath, '', $Utf8) } catch { }
+    for ($i = 0; $i -lt 30; $i++) {
+        Start-Sleep -Milliseconds 200
+        try {
+            $fs = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
+            $fs.Close()
+            break
+        } catch { }
+    }
 }
+# 万一上一个进程没来得及删, 留着会让新进程一启动就退出
+if (Test-Path $stopPath) { Remove-Item $stopPath -Force -ErrorAction SilentlyContinue }
+
+Say '  [3/3] 启动守护进程...'
+Start-Process 'powershell.exe' -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', (Join-Path $core 'presence-daemon.ps1') -WindowStyle Hidden
+Start-Sleep -Seconds 2
+Say '        已启动'
 
 Say ''
 Say '  接下来：'

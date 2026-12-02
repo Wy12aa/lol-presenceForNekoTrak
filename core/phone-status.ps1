@@ -61,7 +61,7 @@ function Get-PJson([string]$url, [string]$auth, [int]$timeoutMs = 700) {
     $req.Proxy = $null
     $req.Timeout = $timeoutMs
     $req.ReadWriteTimeout = $timeoutMs
-    $req.KeepAlive = $false
+    $req.KeepAlive = $true
     if ($auth) { $req.Headers.Add('Authorization', $auth) }
     $resp = $req.GetResponse()
     $sr = New-Object IO.StreamReader($resp.GetResponseStream(), [Text.Encoding]::UTF8)
@@ -227,7 +227,8 @@ function Get-PhoneStatus {
         } catch { }
     }
 
-    $cmd = 'dumpsys activity activities|grep topResumedActivity;dumpsys window|grep mCurrentFocus;dumpsys power|grep mWakefulness;dumpsys battery|grep level;dumpsys battery|grep status;dumpsys power|grep Display'
+    # 合并同类 dumpsys: 6 次 -> 4 次; 保留 mCurrentFocus 作为兜底
+    $cmd = 'dumpsys activity activities|grep -m1 topResumedActivity;dumpsys window|grep -m1 mCurrentFocus;dumpsys power|grep -E "mWakefulness|Display Power";dumpsys battery|grep -E "level|status"'
 
     # 先试 phone.txt 里的序列号; 失效(端口变了/重启)就从 adb devices 现取
     $cands = @($serial)

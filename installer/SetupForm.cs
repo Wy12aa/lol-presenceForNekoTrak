@@ -141,6 +141,7 @@ namespace LolPresenceSetup
             try
             {
                 Say("正在解压文件到 " + dir);
+                StopDaemon(dir);
                 ExtractTo(dir);
                 Say("文件解压完成");
                 StartInstallScript(dir);
@@ -152,6 +153,41 @@ namespace LolPresenceSetup
                 _status.Text = "安装失败";
                 Say("失败：" + ex.Message);
             }
+        }
+
+        // 覆盖升级: 旧的守护进程还在跑时, adb.exe 会被占用导致解压失败,
+        // 而且 presence-daemon.ps1 是启动时加载的, 不重启就换不掉。
+        // 所以解压前先让它优雅退出(它会自己删掉 stop 文件)。
+        private void StopDaemon(string dir)
+        {
+            var data = Path.Combine(dir, "data");
+            var lockPath = Path.Combine(data, "daemon.lock");
+            if (!File.Exists(lockPath)) return;
+
+            try
+            {
+                using (var fs = new FileStream(lockPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+                return;   // 锁能独占打开 -> 本来就没在跑
+            }
+            catch { }
+
+            Say("检测到守护进程正在运行，先停下来再覆盖文件…");
+            var stop = Path.Combine(data, "daemon.stop");
+            try { File.WriteAllText(stop, ""); } catch { }
+
+            for (int i = 0; i < 40; i++)
+            {
+                Thread.Sleep(200);
+                try
+                {
+                    using (var fs = new FileStream(lockPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+                    break;
+                }
+                catch { }
+            }
+            // 万一它没来得及自己删, 留着会让新进程一启动就退出
+            try { if (File.Exists(stop)) File.Delete(stop); } catch { }
+            Say("旧进程已退出");
         }
 
         private Process _proc;

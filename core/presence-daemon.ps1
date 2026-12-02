@@ -3,10 +3,15 @@
 # NekoTrak 那边只管 type 文件, 不再每条都启动 PowerShell
 param(
     [int]$IntervalMs = 1800,
+    [int]$GameIntervalMs = 2500,
     [switch]$Once
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
+
+# 降到低于正常优先级, 打游戏时尽量不抢 CPU
+try { (Get-Process -Id $PID).PriorityClass = 'BelowNormal' } catch { }
+
 $Core = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
 $Root = Split-Path $Core -Parent
 $Data = Join-Path $Root 'data'
@@ -64,6 +69,10 @@ $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIden
 Log ('daemon start admin=' + $isAdmin)
 
 try {
+    $lastPhone = ''
+    $phoneAge = 99
+    $prevPhase = ''
+
     while ($true) {
         # 管理器(可能不是管理员)通过停止标记文件来优雅退出
         if (Test-Path (Join-Path $Data 'daemon.stop')) {
@@ -83,10 +92,31 @@ try {
         $lol = ''
         $phone = ''
         try { $lol = Invoke-LolStatus } catch { }
-        try { if (-not $lol) { $phone = Invoke-PhoneStatus } } catch { }
+        try {
+            if (-not $lol) {
+                # 手机状态查询要 spawn adb + 跑 dumpsys, 单次 300ms 左右,
+                # 空闲时限频到约 5 秒一次, 中间复用上次结果
+                if ($phoneAge -ge 3 -or -not $lastPhone) {
+                    $lastPhone = Invoke-PhoneStatus
+                    $phoneAge = 0
+                }
+                $phoneAge++
+                $phone = $lastPhone
+            } else {
+                # 游戏内不需要手机状态; 回到空闲后立刻重新查一次
+                $lastPhone = ''
+                $phoneAge = 99
+            }
+        } catch { }
 
-        Save-Text $OutLol $lol
-        Save-Text $OutPhone $phone
+        # 一局刚结束 -> 标记今日统计需要刷新(只在这一刻查一次)
+        $ph = [string]$Script:LastPhase
+        if ($prevPhase -eq 'InProgress' -and $ph -ne 'InProgress') { $Script:TodayDirty = $true }
+        if ($ph -eq 'EndOfGame' -or $ph -eq 'PreEndOfGame') { $Script:TodayDirty = $true }
+        $prevPhase = $ph
+
+        if ($lol -ne $Script:LastOutLol) { Save-Text $OutLol $lol; $Script:LastOutLol = $lol }
+        if ($phone -ne $Script:LastOutPhone) { Save-Text $OutPhone $phone; $Script:LastOutPhone = $phone }
         Save-Text $Heartbeat ((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))
         Log ('lol=[' + $lol + '] phone=[' + $phone + '] phase=' + $Script:LastPhase + ' lcu=' + $Script:HasSession + ' ' + [int]$sw.ElapsedMilliseconds + 'ms')
 
@@ -135,6 +165,11 @@ try {
         }
 
         $wait = $IntervalMs - [int]$sw.ElapsedMilliseconds
+        # 对局内放慢到 2.5 秒: NekoTrak 那边本来就是几秒读一次文件,
+        # 而每次轮询都要让游戏进程序列化一遍数据, 拉得越勤越容易抢帧。
+        if ($lol -and $Script:LastPhase -eq 'InProgress') {
+            $wait = $GameIntervalMs - [int]$sw.ElapsedMilliseconds
+        }
         if ($wait -lt 200) { $wait = 200 }
         Start-Sleep -Milliseconds $wait
     }
