@@ -1,0 +1,48 @@
+# 运行时生成 / 个人数据（绝对不要提交）
+phone.txt
+lcu.cache
+eog.cache
+today.json
+daemon.log
+daemon.lock
+daemon.stop
+lol-status.log
+phone.log
+phone.cache
+ticks.log
+last-run.txt
+daemon-heartbeat.txt
+out-lol.txt
+out-phone.txt
+datetest.txt
+
+# 运行时数据与第三方二进制
+data/
+tools/
+
+
+# 构建产物（发布时作为 Release 附件，不进源码仓库）
+LolPresenceSetup.exe
+NekoTrakStatus.exe
+LolPresenceUninstall.exe
+
+# 编译产物
+manager/bin/
+manager/obj/
+installer/bin/
+installer/obj/
+installer/payload.zip
+installer/stage/
+uninstaller/bin/
+uninstaller/obj/
+*.user
+*.suo
+
+# 本地脚本，不入库
+publish.ps1
+recover.ps1
+damage-report.txt
+
+# 编辑器
+.vs/
+.vscode/
